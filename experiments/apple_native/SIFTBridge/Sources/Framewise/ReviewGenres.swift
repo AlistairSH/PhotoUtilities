@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import NativePhotoAnalysis
 import Photos
@@ -5,20 +6,49 @@ import SwiftUI
 
 struct ReviewGenres {
     var labels: Set<SceneGenre> = []
-    var dismissed: Set<SceneGenre> = []
     var savedLabels: Set<SceneGenre> = []
     var detail: String?
     var failureReason: String?
     var analysisUnavailable = false
 }
 
+// Local preferences follow the Photos asset ID or the selected Files path.
+enum GenreDismissals {
+    static func read(_ identity: FavoriteIdentity, defaults: UserDefaults = .standard) -> Set<SceneGenre> {
+        Set((defaults.stringArray(forKey: key(for: identity)) ?? []).compactMap(SceneGenre.init(rawValue:)))
+    }
+
+    static func set(_ genre: SceneGenre, dismissed: Bool, for identity: FavoriteIdentity,
+                    defaults: UserDefaults = .standard) {
+        var genres = read(identity, defaults: defaults)
+        if dismissed { genres.insert(genre) } else { genres.remove(genre) }
+        let key = key(for: identity)
+        if genres.isEmpty {
+            defaults.removeObject(forKey: key)
+        } else {
+            defaults.set(genres.map(\.rawValue).sorted(), forKey: key)
+        }
+    }
+
+    private static func key(for identity: FavoriteIdentity) -> String {
+        let value: String
+        switch identity {
+        case let .file(url): value = "file:\(url.standardizedFileURL.path)"
+        case let .photos(identifier): value = "photos:\(identifier)"
+        }
+        let digest = SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+        return "Framewise.GenreDismissals.\(digest)"
+    }
+}
+
 enum PhotosGenres {
     struct Change {
         let keywords: Set<String>
         let editedAt: Date?
+        let changed: Bool
     }
 
-    @available(macOS 27, *)
+    @available(macOS 27, iOS 27, *)
     @MainActor static func write(identifier: String, adding: Set<String>, removing: Set<String>,
                                  loadedAt: Date) async throws -> Change {
         try await ReviewRemoval.authorizePhotosAccess()
@@ -28,7 +58,7 @@ enum PhotosGenres {
         let additions = adding.subtracting(before)
         let removals = removing.intersection(before)
         guard !additions.isEmpty || !removals.isEmpty else {
-            return Change(keywords: before, editedAt: nil)
+            return Change(keywords: before, editedAt: nil, changed: false)
         }
         try Task.checkCancellation()
         try await PHPhotoLibrary.shared().performChanges {
@@ -44,7 +74,7 @@ enum PhotosGenres {
             throw GenreError.verification
         }
         let wasCurrent = asset.modificationDate.map { $0 <= loadedAt } ?? true
-        return Change(keywords: after, editedAt: after == expected && wasCurrent ? Date() : nil)
+        return Change(keywords: after, editedAt: after == expected && wasCurrent ? Date() : nil, changed: true)
     }
 }
 

@@ -1,8 +1,9 @@
 # Native migration status
 
 [Framewise](../../README.md) is the native macOS app for digital-photo review.
-The [scanner and batch CLI](../../CLI.md) continues to own scanner workflows,
-SQLite history and ZIP archive/restore. The [geometry gate](GEOMETRY_GATE.md)
+The [scanner and batch CLI](../../CLI.md) owns acquisition IDs, SQLite history
+and ZIP archive/restore. Framewise has a separate macOS scanner panel for
+capturing and reviewing sheets. The [geometry gate](GEOMETRY_GATE.md)
 retains SIFT. Focus validation is documented in [EDGE_PERFORMANCE.md](EDGE_PERFORMANCE.md)
 and [DECISION_PARITY.md](DECISION_PARITY.md).
 
@@ -26,12 +27,12 @@ recommendations and outstanding validation.
 | SIFT supplementation | Used by Framewise and validated on macOS | Separate SIFTBridge wraps pinned OpenCV 4.11.0; all 11,325 pair decisions and raw evidence agree, restoring all three labeled SIFT-only links. iOS XCFramework/device validation remains open; no Python application runtime is required. See SIFT_GATE.md. |
 | Native homographic alternative | Retain SIFT; tested request fails replacement gate | All returned confidences are 1, including unrelated/featureless controls; known crops misalign. Padding removes dimension rejection but does not recover validated match evidence. See GEOMETRY_GATE.md; human labels and held-out correspondence/coverage validation precede any replacement. |
 | Face/body/animal/saliency and native quality evidence | Replace with limitations | Existing native evidence reused, including availability failure for unsupported aesthetics. No confidence-to-quality or aesthetic-to-merit equivalence assumed. iOS/iPadOS validation still needed. |
-| Scene classification | Requires further experimentation | Optional Vision labels are evidence, not validated category assignments; no labeled confusion matrix. |
+| Scene classification | Used for Framewise genre suggestions | Local Vision suggestions can be saved or dismissed. A labeled accuracy evaluation remains open. |
 | Foundation Models semantic/aesthetic assessment | Retain existing implementation (disabled in accepted pipeline) | No unvalidated local language-model output is introduced. Availability and image capability need explicit checks before any future use; Vision evidence is the current fallback. |
 | Tier ranking and standalone policy | Used by Framewise | Full Swift port preserves tiers, explanations and ordering on the 151-image fixture and synthetic boundary cases. Full-batch references, ties, no quotas and advisory composition are unchanged. |
 | Review UI and orchestration | Implemented in Framewise | NativePhotoAnalysis preserves the 151-image fixture’s decisions, pair evidence and ordering. Framewise supports files and Photos picker inputs, progress, cancellation, and confirmed removal. See [COORDINATOR.md](COORDINATOR.md) and [UI.md](UI.md). |
 | SQLite/history | Retain existing implementation | No portability blocker demonstrated; no experiment DB, schema or historical record changes. |
-| Scanner capture, splitting, fixed retouch and ICC | Retain existing implementation | Explicitly outside scope; no changes. |
+| Scanner capture and splitting | Available in Framewise for macOS and in the CLI | Framewise uses Image Capture or optional local SANE, retains the sheet master, and supports capture cancellation and recovery. The current native hardware workflow and calibrated ICC round trips remain unverified. |
 
 The Accelerate/partial-selection backend passes the frozen decision gate and is
 3.27× faster in the paired eight-view benchmark. Full replay takes 71 seconds,

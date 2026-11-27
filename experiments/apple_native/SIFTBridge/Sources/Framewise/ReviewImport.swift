@@ -39,10 +39,9 @@ enum ReviewImport {
         let copy = try source.replacingFile(at: staged, withBytesAt: staged)
         guard copy.sha256 == source.sha256 else { throw ImportError.fileChanged }
 
-        let keywords = (try? FileFavorite.writeGenres(adding: [], removing: [],
-                            to: staged, expectedDigest: copy.sha256).existing) ?? []
+        let keywords = try FileFavorite.readKeywords(staged, expectedDigest: copy.sha256)
         let genres = Set(SceneGenre.allCases.map(\.rawValue))
-        if #available(macOS 27, *), !keywords.isDisjoint(with: genres) {
+        if #available(macOS 27, iOS 27, *), !keywords.isDisjoint(with: genres) {
             do {
                 try await ReviewRemoval.authorizePhotosAccess()
             } catch {
@@ -61,7 +60,7 @@ enum ReviewImport {
         }
     }
 
-    @available(macOS 27, *)
+    @available(macOS 27, iOS 27, *)
     private static func importWithKeywords(_ staged: URL, original: URL, keywords: Set<String>) async throws -> String? {
         // Track the created asset so a keyword failure cannot trigger a second import.
         let identifier = OSAllocatedUnfairLock<String?>(initialState: nil)

@@ -58,6 +58,40 @@ func writeImage(_ url: URL) throws {
         let categorized = try await coordinator.analyze(inputs, autoRotate: false, classifyScenes: true)
         precondition(Set(categorized.sceneGenres?.keys.map { $0 } ?? []) == Set(inputs.map(\.id)))
         precondition(categorized.policyJSON == result.policyJSON, "Genre analysis changed review policy")
+        let compact = try await coordinator.analyzeForReview(inputs, autoRotate: false, classifyScenes: true)
+        precondition(compact.orderedGroups == result.orderedGroups && compact.orderedUngrouped == result.orderedUngrouped)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let compactPhotos = try encoder.encode(compact.photos)
+        let diagnosticPhotos = try encoder.encode(result.photos)
+        precondition(compactPhotos == diagnosticPhotos && compact.sceneGenres == categorized.sceneGenres)
+        precondition(compact.previews.count == inputs.count && compact.previews.allSatisfy { $0.aspect == 1 })
+
+        func rejectPresentation(_ policy: [String: Any], scales: [ReviewScale] = result.batch.focus_rows) throws {
+            do {
+                _ = try ReviewPresentation(policy: policy, inputs: inputs, scales: scales)
+                fatalError("Accepted malformed presentation")
+            } catch ReviewError.invalid(let message) {
+                precondition(message.hasPrefix("Couldn’t prepare review"))
+            }
+        }
+        let policy = try ReviewPolicy.evaluate(result.batch)
+        guard let rows = policy["images"] as? [[String: Any]] else { fatalError("Missing policy rows") }
+        var malformed = policy
+        malformed["images"] = Array(rows.dropLast())
+        try rejectPresentation(malformed)
+        malformed["images"] = Array(rows.reversed())
+        try rejectPresentation(malformed)
+        malformed = policy
+        malformed["groups"] = [["members": [0, 0]]]
+        try rejectPresentation(malformed)
+        malformed["groups"] = [["members": [0, inputs.count]]]
+        try rejectPresentation(malformed)
+        try rejectPresentation(policy, scales: result.batch.focus_rows.filter {
+            $0.path != first.path || $0.max_dimension != 1024
+        })
+        print("Compact review parity and malformed presentation rejection checks passed")
+
         let after = try Data(contentsOf:first)
         precondition(after == original)
         for stage in [AnalysisProgress.Stage.analyzing,.matching,.ranking,.verifying] {

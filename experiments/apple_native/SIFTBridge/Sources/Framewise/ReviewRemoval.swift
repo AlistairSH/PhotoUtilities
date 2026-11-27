@@ -8,19 +8,29 @@ enum ReviewRemoval {
     }
 
     static func trash(_ source: AnalyzedSource) throws {
-        let url = source.input.url
-        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileResourceIdentifierKey]
-        func metadata() throws -> URLResourceValues {
-            try URL(fileURLWithPath: url.path).resourceValues(forKeys: keys)
+        #if os(macOS)
+        var coordinationError: NSError?
+        var outcome: Result<Void, Error>?
+        NSFileCoordinator().coordinate(writingItemAt: source.input.url, options: .forDeleting,
+                                       error: &coordinationError) { url in
+            outcome = Result {
+                let baseline = try FileFavorite.fileStat(url)
+                do {
+                    try FileFavorite.commitIfCurrent(url, baseline: baseline,
+                                                     matches: { try source.matchesFile(at: url) }) {
+                        try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+                    }
+                } catch FileFavorite.StorageError.changed {
+                    throw RemovalError.fileChanged
+                }
+            }
         }
-        let before = try metadata()
-        guard before.isRegularFile == true, before.isSymbolicLink == false,
-              try source.matchesFile() else { throw RemovalError.fileChanged }
-        let after = try metadata()
-        guard after.isRegularFile == true, after.isSymbolicLink == false,
-              let identity = before.fileResourceIdentifier,
-              identity.isEqual(after.fileResourceIdentifier) else { throw RemovalError.fileChanged }
-        try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+        if let outcome { return try outcome.get() }
+        if let coordinationError { throw coordinationError }
+        throw RemovalError.fileChanged
+        #else
+        throw RemovalError.fileChanged
+        #endif
     }
 
     static func authorizePhotosAccess() async throws {

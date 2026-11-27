@@ -13,7 +13,7 @@ struct ScanPreviewGrid: View {
             }
             .padding(18)
         }
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(ReviewPalette.background)
     }
 }
 

@@ -7,10 +7,11 @@ Framewise is the SwiftUI app built on NativePhotoAnalysis. See the
 
 Use **Choose Files…** or **Choose from Photos…** to select up to 500 JPEG,
 HEIC/HEIF, PNG or single-image TIFF images. The file picker also accepts PSD and
-RAW images that macOS can decode as a single image. Set **Auto-rotate** before
-choosing a batch. Scanning starts when you confirm the selection. **Stop Scan** cancels
-loading or analysis. Successful results
-show related sets and an ungrouped set in the sidebar, tier totals, ordered photo
+RAW images that macOS can decode as a single image. Scanning starts when you
+confirm the selection. Framewise automatically saves initial genre suggestions
+and confident quarter-turn alignment where supported. **Stop Scan** stops
+remaining work. Committed edits stay saved, and the status reports completed
+saves, preview-only changes and changes that could not be verified. Results show related sets and an ungrouped set in the sidebar, tier totals, ordered photo
 cards, focus notes, positive and advisory reasons, applied rotations and ranks
 within displayed sets. Subject boxes can be toggled with the accepted legend.
 Show in Finder reveals the original for selections made through the file picker.
@@ -61,13 +62,21 @@ reserved space. This keeps the HDR gain map and other indexed images in place.
 A supported file must be writable, and macOS must allow staging and replacing it
 on the same volume. A failed write leaves the original intact.
 
-On opening a review, Framewise can import a legacy Favorite (or the old explicit
-Framewise removal marker) from a full-filename or unambiguous stem-only XMP
-companion. Framewise never creates, changes or deletes a sidecar. The tooltip
-reports a retained or ignored companion. Only the Favorite state is imported;
-an embedded migration marker prevents the retained companion from overriding a
-subsequent heart change, even if another app updates unrelated companion fields. A disk keyword does not set the native Photos Favorite
-when the file is imported into the Photos library.
+Framewise reads file Favorites from embedded metadata. External XMP sidecars
+are ignored. A disk Favorite does not set the native Photos Favorite when the
+file is imported into the Photos library.
+
+A removed genre is excluded from automatic suggestions in future reviews on
+this device. Dismissals follow the file location or Photos asset ID. Adding the
+genre manually clears the dismissal. If storage refuses removal, an existing
+saved label stays visible. Supported TIFF and PSD files also remove the exact
+genre from embedded IPTC records. Other keywords and encoded pixels are preserved.
+
+For alignment, Framewise saves the orientation of supported JPEG, PNG, TIFF,
+HEIC and HEIF files only when ImageIO can copy the source without re-encoding and
+verify the resulting orientation. Some layouts and provider permissions prevent
+saving. Editable Photos assets use a PhotoKit content adjustment that retains
+the library original. Live Photos and denied edits keep preview alignment only.
 
 **Save to Photos** copies the original file on a disk review card to the Photos
 library after macOS grants permission to add photos. Each click imports one
@@ -77,7 +86,8 @@ The card shows **Saved to Photos** after a successful import and keeps that
 status through **Scan Again** in the same review.
 
 **Delete…** asks for confirmation. A file selection goes to the Mac Trash
-after the app checks that its contents still match the analyzed file.
+after a coordinated file operation checks that its identity stays stable and its
+contents match the reviewed version.
 The remaining cards keep their analysis and update their displayed counts and
 ranks. Click **Scan Again** to recompute the review for the remaining photos.
 In the Photos-enabled build, **Delete…** moves the confirmed asset to Recently
@@ -87,6 +97,14 @@ items in Photos or use **Put Back** in Finder for files moved to Trash.
 Open **Help → Framewise Help** to search topics inside the app. The Help menu also
 lists individual topics. Use **Window → Show Framewise** to restore the main
 review window after it has been minimized, hidden or closed.
+
+## Scanner recovery
+
+Use **Stop Capture** during an active scanner job. Image Capture connection and
+SANE discovery have a 30-second timeout. Capture has a 10-minute timeout. If a
+stopped or failed scan may have left files, **Reveal Capture Folder** shows the
+recovery directory. Inspect the output and use **Add Saved Sheet…** if it is
+suitable for review. Failed captures leave the queued sheets available.
 
 ## Build
 
@@ -108,13 +126,12 @@ State property wrapper but lacks the SwiftUIMacros compiler plugin. The app's
 
 ## Validation
 
-Run `SIFTBridge/check_favorites.sh` to check disk Favorites on disposable
-JPEG, TIFF, PNG and PSD files. Pass sample paths as optional arguments to verify
-on copies. The checks compare encoded image data before and after, verify
-unrelated metadata and permissions, and exercise repeated writes, reopening,
-migration and rollback. On macOS 27.0.1, the Image I/O copy API also reported
-success on sample HEICs, but changed their container brands and did not
-establish preservation of auxiliary items. HEIC/HEIF writes are disabled.
+Run `SIFTBridge/check_favorites.sh` to check file metadata on disposable JPEG,
+TIFF, PNG and PSD fixtures. Pass sample paths as optional arguments to verify
+on copies. The checks cover encoded image bytes, preservation of unrelated
+keywords, permissions, source-version checks, reopening and ignored sidecars.
+HEIC/HEIF Favorite and genre writes are review-only. Orientation uses a
+separate verified path.
 
 For a live PhotoKit check in a disposable test library, mark one fixture as a
 Favorite in Photos and leave a second fixture unmarked. Review both in the
@@ -135,7 +152,8 @@ copy checksums are verified separately. That initial run was a small UI smoke te
 investigation is recorded below; device validation remains open. The coordinator's earlier full 151-photo
 parity result remains documented in COORDINATOR.md.
 
-Saved reviews, mobile builds and memory/thermal validation remain open.
+The arm64 iOS Simulator build passed. Saved reviews and physical-device memory
+and thermal validation remain open.
 
 For version 0.3, the signed app opened the system picker and displayed its
 selected-items privacy notice. A local file-provider test transferred five
@@ -223,3 +241,20 @@ took 160.79 seconds including comparison overhead, independently confirming the
 updated UI's 2m 45s result is near the complete native engine's current runtime.
 Per-phase timings are validated as finite/nonnegative complete phase data in the
 comparison harness; the private summary retains the exact phase durations.
+
+## iPhone and iPad file metadata
+
+The mobile target uses the native Files picker and the same verified embedded
+Favorite and genre writer as macOS for supported JPEG, PNG, single-image TIFF and
+PSD originals. Saving coordinates with the file provider, preserves unrelated
+keywords and other metadata, verifies unchanged image data and checks for source
+changes before atomic replacement. RAW, HEIC/HEIF, unsafe layouts and unavailable
+write access keep Favorite and genre changes review-only. Compatible HEIC/HEIF
+files can still save orientation separately. A failed removal keeps the last
+known saved genre visible. Photos selections use native PhotoKit Favorites,
+keywords and rotation edits with permission.
+
+The filesystem checks run the shared byte-preserving XMP parser and container
+writer against generated fixtures. Device checks should include On My iPhone/iPad,
+iCloud Drive and a read-only provider, reopening files after changing Favorites
+and genres, saving automatic alignment, and denying Photos access.

@@ -1,11 +1,25 @@
 import SwiftUI
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import ImageIO
 import CoreImage
 import UniformTypeIdentifiers
 import PhotosUI
 import Photos
 import NativePhotoAnalysis
+
+enum ReviewPalette {
+    #if os(macOS)
+    static let background = Color(nsColor: .windowBackgroundColor)
+    static let separator = Color(nsColor: .separatorColor)
+    #else
+    static let background = Color(uiColor: .systemGroupedBackground)
+    static let separator = Color(uiColor: .separator)
+    #endif
+}
 
 // Explicit wrapper alias also builds with CLT SDKs lacking the new State macro plugin.
 typealias ViewState<Value> = SwiftUI.State<Value>
@@ -18,7 +32,7 @@ typealias ViewState<Value> = SwiftUI.State<Value>
 @MainActor final class ReviewModel: ObservableObject {
     @Published private(set) var incomingPreviews: [URL]?
     @Published var inputs: [URL] = []
-    @Published var result: AnalysisResult?
+    @Published var result: AnalysisReview?
     @Published var selectedSet = 0
     @Published var running = false
     @Published var cancelling = false
@@ -56,24 +70,34 @@ typealias ViewState<Value> = SwiftUI.State<Value>
         let sets = result.orderedGroups + (result.orderedUngrouped.isEmpty ? [] : [result.orderedUngrouped])
         return sets.map { $0.filter { !removedURLs.contains(result.sources[$0].input.url) } }
     }
+    static var fileTypes: [UTType] {
+        [.jpeg, .png, .tiff, .heic, .heif, .rawImage,
+         UTType(importedAs: "com.adobe.photoshop-image", conformingTo: .image)]
+            + [UTType(filenameExtension: "psd")].compactMap { $0 }
+    }
+
+    func reviewFiles(_ urls: [URL]) {
+        guard !busy, !urls.isEmpty else { return }
+        guard urls.count <= 500 else { error = "Choose up to 500 photos at a time."; return }
+        let access = urls.filter { $0.startAccessingSecurityScopedResource() }
+        scoped.forEach { $0.stopAccessingSecurityScopedResource() }
+        scoped = access
+        pickedFiles = []
+        assetIdentifiers = [:]
+        setInputs(urls.sorted { $0.path.utf8.lexicographicallyPrecedes($1.path.utf8) })
+        analyze()
+    }
+
+    #if os(macOS)
     func chooseFiles() {
         guard !busy else { return }
         let panel = NSOpenPanel()
         panel.title = "Choose photos to review"
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = true
-        panel.allowedContentTypes = [.jpeg, .png, .tiff, .heic, .heif, .rawImage,
-            UTType(importedAs: FavoriteContainer.Format.psd.rawValue, conformingTo: .image)]
-            + [UTType(filenameExtension: "psd")].compactMap { $0 }
+        panel.allowedContentTypes = Self.fileTypes
         guard panel.runModal() == .OK else { return }
-        guard panel.urls.count <= 500 else { error = "Choose up to 500 photos at a time."; return }
-        scoped.forEach { $0.stopAccessingSecurityScopedResource() }
-        scoped = panel.urls.filter { $0.startAccessingSecurityScopedResource() }
-        pickedFiles = []
-        assetIdentifiers = [:]
-        // Match the accepted CLI's stable source order, independent of Finder sorting.
-        setInputs(panel.urls.sorted { $0.path.utf8.lexicographicallyPrecedes($1.path.utf8) })
-        analyze()
+        reviewFiles(panel.urls)
     }
 
     func reviewScannedPhotos(_ urls: [URL], folder: URL) {
@@ -86,6 +110,8 @@ typealias ViewState<Value> = SwiftUI.State<Value>
         setInputs(urls)
         analyze()
     }
+
+    #endif
 
     func loadPhotos(_ selection: [PhotosPickerItem]) {
         guard !busy, !selection.isEmpty else { return }
@@ -191,8 +217,9 @@ typealias ViewState<Value> = SwiftUI.State<Value>
         let activity = ProcessInfo.processInfo.beginActivity(options:.userInitiatedAllowingIdleSystemSleep,
             reason:"Review user-selected photos")
         defer { ProcessInfo.processInfo.endActivity(activity) }
+        var initialEdits = InitialEdits()
         do {
-            let value = try await coordinator.analyze(analysisInputs, classifyScenes: true) { progress in
+            let value = try await coordinator.analyzeForReview(analysisInputs, classifyScenes: true) { progress in
                 Task { @MainActor [weak self] in
                     guard let self, self.generation == runID, self.running, !self.cancelling, self.result == nil else { return }
                     let title: String, detail: String
@@ -227,20 +254,13 @@ typealias ViewState<Value> = SwiftUI.State<Value>
             try Task.checkCancellation()
             favorites = loadedFavorites
             rotations = [:]
-            for source in value.sources {
-                if let checksum = loadedFavorites[.file(source.input.url)]?.fileSnapshot?.updatedDigest {
-                    var draft = ReviewRotation(source: source)
-                    draft.savedSource = source.withMetadataChecksum(checksum)
-                    rotations[source.input.id] = draft
-                }
-            }
             result = value; selectedSet = 0
-            try await applyGenreSuggestions(value)
+            try await applyInitialEdits(value, summary: &initialEdits)
             try Task.checkCancellation()
             fraction = 1
-            status = "\(value.photos.count) \(value.photos.count == 1 ? "photo" : "photos") reviewed in \(duration(value.timings?["total"] ?? 0))"
+            status = initialEdits.message(heading: "Scan complete · \(value.photos.count) reviewed")
         } catch is CancellationError {
-            status = "Scan stopped"
+            status = initialEdits.message(heading: "Scan stopped")
         } catch {
             self.error = error.localizedDescription
             status = "Analysis could not finish"
@@ -281,7 +301,7 @@ typealias ViewState<Value> = SwiftUI.State<Value>
                 if let state = previous[.file(url)], state.fileSnapshot?.sessionOnly == true {
                     states[.file(url)] = state
                 } else {
-                    states[.file(url)] = .file(FileFavorite.load(url, expectedDigest: source.sha256))
+                    states[.file(url)] = .file(FileFavorite.load(url))
                 }
             }
             return states
@@ -297,8 +317,7 @@ typealias ViewState<Value> = SwiftUI.State<Value>
     }
 
     func toggleFavorite(_ source: AnalyzedSource) {
-        var draft = rotation(for: source)
-        let current = draft.savedSource ?? source
+        let current = rotation(for: source).savedSource ?? source
         let url = current.input.url
         guard !busy, inputs.contains(url), let identity = favoriteIdentity(for: url),
               let state = favorites[identity], state.unavailableReason == nil else { return }
@@ -313,6 +332,7 @@ typealias ViewState<Value> = SwiftUI.State<Value>
             do {
                 switch identity {
                 case .file:
+                    var draft = rotation(for: source)
                     let digest = try await Task.detached(priority: .userInitiated) {
                         try FileFavorite.write(favorite, to: url, expectedDigest: current.sha256)
                     }.value
@@ -327,10 +347,12 @@ typealias ViewState<Value> = SwiftUI.State<Value>
                     }
                     favorites[identity] = .known(favorite)
                 }
-            } catch FileFavorite.StorageError.unsafe {
-                favorites[identity] = .file(.init(isFavorite: favorite, sessionOnly: true,
-                                                  note: FileFavorite.StorageError.unsafe.localizedDescription))
             } catch {
+                if case FileFavorite.StorageError.unsafe = error {
+                    favorites[identity] = .file(.init(isFavorite: favorite, sessionOnly: true,
+                        note: error.localizedDescription))
+                    return
+                }
                 self.error = "Couldn’t change Favorite for “\(url.lastPathComponent)”. \(error.localizedDescription)"
             }
         }
@@ -346,21 +368,61 @@ typealias ViewState<Value> = SwiftUI.State<Value>
                       enabled: !busy) { self.toggleGenre($0, for: source) }
     }
 
-    private func applyGenreSuggestions(_ value: AnalysisResult) async throws {
-        phaseTitle = "Save genre keywords"
+    private enum InitialEdit {
+        case saved, previewOnly, unverified, unchanged
+    }
+
+    private struct InitialEdits {
+        var saved = 0
+        var previewOnly = 0
+        var unverified = 0
+
+        mutating func record(_ edit: InitialEdit) {
+            switch edit {
+            case .saved: saved += 1
+            case .previewOnly: previewOnly += 1
+            case .unverified: unverified += 1
+            case .unchanged: break
+            }
+        }
+
+        func message(heading: String) -> String {
+            let savedText = saved == 1 ? "1 initial change saved" : "\(saved) initial changes saved"
+            var parts = [heading, savedText]
+            if previewOnly > 0 { parts.append("\(previewOnly) preview-only") }
+            if unverified > 0 { parts.append("\(unverified) could not be verified") }
+            return parts.joined(separator: " · ")
+        }
+    }
+
+    private func applyInitialEdits(_ value: AnalysisReview, summary: inout InitialEdits) async throws {
+        phaseTitle = "Apply initial genres and alignment"
         for (index, source) in value.sources.enumerated() {
             try Task.checkCancellation()
             let identity = genreIdentity(for: source)
             var state = genres[identity] ?? ReviewGenres()
             let suggestions = value.sceneGenres?[source.input.id]
             state.analysisUnavailable = suggestions == nil
-            let additions = Set(suggestions ?? []).subtracting(state.dismissed)
+            let additions = Set(suggestions ?? []).subtracting(GenreDismissals.read(identity))
             state.labels.formUnion(additions)
             genres[identity] = state
             fraction = Double(index) / Double(value.sources.count)
-            status = "Saving genre keywords for photo \(index + 1) of \(value.sources.count)"
-            // Read existing genre keywords even when Vision abstains.
-            await saveGenres(for: source, adding: additions, removing: [])
+            status = "Applying initial changes for photo \(index + 1) of \(value.sources.count)"
+            summary.record(await saveGenres(for: source, adding: additions, removing: []))
+
+            try Task.checkCancellation()
+            guard rotation(for: source).pendingTurns != 0 else { continue }
+            do {
+                try await persistRotation(source)
+                summary.record(.saved)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                var draft = rotation(for: source)
+                draft.saveFailure = error.localizedDescription
+                rotations[source.input.id] = draft
+                summary.record(.previewOnly)
+            }
         }
     }
 
@@ -372,50 +434,52 @@ typealias ViewState<Value> = SwiftUI.State<Value>
         if remove {
             // Keep a saved label visible until storage confirms removal.
             if !state.savedLabels.contains(genre) { state.labels.remove(genre) }
-            state.dismissed.insert(genre)
         } else {
-            state.dismissed.remove(genre)
             state.labels.insert(genre)
         }
+        GenreDismissals.set(genre, dismissed: remove, for: identity)
         genres[identity] = state
         savingGenres = true
         Task {
             defer { savingGenres = false }
-            await saveGenres(for: source, adding: remove ? [] : [genre], removing: remove ? [genre] : [])
+            _ = await saveGenres(for: source, adding: remove ? [] : [genre], removing: remove ? [genre] : [])
         }
     }
 
-    private func saveGenres(for source: AnalyzedSource, adding: Set<SceneGenre>, removing: Set<SceneGenre>) async {
+    private func saveGenres(for source: AnalyzedSource, adding: Set<SceneGenre>, removing: Set<SceneGenre>) async -> InitialEdit {
         let identity = genreIdentity(for: source)
         var state = genres[identity] ?? ReviewGenres()
         var draft = rotation(for: source)
         let current = draft.savedSource ?? source
         state.detail = nil
         state.failureReason = nil
+        var outcome = InitialEdit.unchanged
         do {
             switch identity {
-            case .file(let url):
+            case .file:
                 if isPhotosSelection { throw GenreError.assetUnavailable }
+                let url = current.input.url
                 let expected = current.sha256
                 let insert = Set(adding.map(\.rawValue))
                 let delete = Set(removing.map(\.rawValue))
                 let worker = Task.detached(priority: .userInitiated) {
-                    try FileFavorite.writeGenres(adding: insert, removing: delete, to: url, expectedDigest: expected)
+                    try FileFavorite.updateGenres(adding: insert, removing: delete, to: url, expectedDigest: expected)
                 }
                 let change = try await withTaskCancellationHandler(operation: { try await worker.value },
                                                                    onCancel: { worker.cancel() })
-                let keywords = change.existing.subtracting(delete).union(change.inserted)
-                let existing = Set(keywords.compactMap(SceneGenre.init(rawValue:)))
-                state.labels.subtract(state.savedLabels.subtracting(existing))
-                state.labels.subtract(removing)
-                state.labels.formUnion(existing)
-                state.savedLabels = existing
+                let persisted = Set(change.keywords.compactMap(SceneGenre.init(rawValue:)))
+                state.labels.subtract(state.savedLabels.subtracting(persisted))
+                state.labels.formUnion(persisted)
+                state.savedLabels = persisted
+                if let failure = change.failure { throw failure }
+                state.labels.subtract(removing.subtracting(persisted))
                 if change.digest != expected {
+                    outcome = .saved
                     draft.savedSource = current.withMetadataChecksum(change.digest)
                     rotations[source.input.id] = draft
                 }
             case .photos(let identifier):
-                guard #available(macOS 27, *) else { throw GenreError.assetUnavailable }
+                guard #available(macOS 27, iOS 27, *) else { throw GenreError.assetUnavailable }
                 let change = try await PhotosGenres.write(identifier: identifier, adding: Set(adding.map(\.rawValue)),
                     removing: Set(removing.map(\.rawValue)),
                     loadedAt: photosSavedAt[identifier] ?? photosLoadedAt)
@@ -424,15 +488,19 @@ typealias ViewState<Value> = SwiftUI.State<Value>
                 state.labels.subtract(removing)
                 state.labels.formUnion(existing)
                 state.savedLabels = existing
+                if change.changed { outcome = .saved }
                 if let editedAt = change.editedAt { photosSavedAt[identifier] = editedAt }
             }
+        } catch GenreError.verification {
+            state.detail = "Framewise couldn’t verify the genre change in Photos."
+            genres[identity] = state
+            return .unverified
         } catch {
             let savedRemovals = removing.intersection(state.savedLabels)
-            state.dismissed.subtract(savedRemovals)
             state.labels.formUnion(savedRemovals)
             if error is CancellationError {
                 genres[identity] = state
-                return
+                return .unchanged
             }
             if !savedRemovals.isEmpty {
                 state.detail = isPhotosSelection ? "Couldn’t remove the genre from Photos." : "Couldn’t remove the genre from the file."
@@ -443,6 +511,8 @@ typealias ViewState<Value> = SwiftUI.State<Value>
             }
         }
         genres[identity] = state
+        if state.failureReason != nil, !adding.isSubset(of: state.savedLabels) { return .previewOnly }
+        return outcome
     }
 
     func rotation(for source: AnalyzedSource) -> ReviewRotation {
@@ -463,46 +533,57 @@ typealias ViewState<Value> = SwiftUI.State<Value>
     func canSaveRotation(_ source: AnalyzedSource) -> Bool {
         let draft = rotation(for: source)
         let url = (draft.savedSource ?? source).input.url
-        return !busy && inputs.contains(url) && draft.pendingTurns != 0
-            && (!isPhotosSelection || (ReviewRemoval.photosLibraryAccessEnabled && assetIdentifiers[url] != nil))
+        guard !busy, inputs.contains(url), draft.pendingTurns != 0 else { return false }
+        if isPhotosSelection {
+            return ReviewRemoval.photosLibraryAccessEnabled && assetIdentifiers[url] != nil
+        }
+        return ReviewRotation.supportsFile(url)
     }
 
     func saveRotation(_ source: AnalyzedSource) {
         guard canSaveRotation(source) else { return }
-        var draft = rotation(for: source)
-        let current = draft.savedSource ?? source
-        let url = current.input.url
-        let turns = draft.pendingTurns
-        let identifier = assetIdentifiers[url]
         savingRotation = true
         Task {
             defer { savingRotation = false }
             do {
-                let updated: AnalyzedSource
-                if let identifier {
-                    let (saved, copy) = try await ReviewRotation.savePhotos(current, identifier: identifier,
-                        turns: turns, loadedAt: photosSavedAt[identifier] ?? photosLoadedAt)
-                    updated = saved
-                    pickedFiles.removeAll { $0.url == url }
-                    pickedFiles.append(copy)
-                    assetIdentifiers.removeValue(forKey: url)
-                    assetIdentifiers[copy.url] = identifier
-                    photosSavedAt[identifier] = Date()
-                    inputs = inputs.map { $0 == url ? copy.url : $0 }
-                } else {
-                    updated = try await Task.detached(priority: .userInitiated) {
-                        try ReviewRotation.saveFile(current, turns: turns)
-                    }.value
-                }
-                savedInputURLs.remove(url)
-                savedInputURLs.insert(updated.input.url)
-                draft.didSave(updated)
-                rotations[source.input.id] = draft
-                status = "Saved rotation to \(identifier == nil ? "file" : "Photos")"
+                try await persistRotation(source)
+                status = isPhotosSelection ? "Saved rotation to Photos" : "Saved rotation to file"
             } catch {
                 self.error = error.localizedDescription
             }
         }
+    }
+
+    private func persistRotation(_ source: AnalyzedSource) async throws {
+        try Task.checkCancellation()
+        var draft = rotation(for: source)
+        let current = draft.savedSource ?? source
+        let url = current.input.url
+        let turns = draft.pendingTurns
+        let updated: AnalyzedSource
+        if isPhotosSelection {
+            guard let identifier = assetIdentifiers[url] else { throw ReviewRotation.SaveError.photosUnavailable }
+            let (saved, copy) = try await ReviewRotation.savePhotos(current, identifier: identifier,
+                turns: turns, loadedAt: photosSavedAt[identifier] ?? photosLoadedAt)
+            updated = saved
+            pickedFiles.removeAll { $0.url == url }
+            pickedFiles.append(copy)
+            assetIdentifiers.removeValue(forKey: url)
+            assetIdentifiers[copy.url] = identifier
+            photosSavedAt[identifier] = Date()
+            inputs = inputs.map { $0 == url ? copy.url : $0 }
+        } else {
+            let worker = Task.detached(priority: .userInitiated) {
+                try ReviewRotation.saveFile(current, turns: turns)
+            }
+            updated = try await withTaskCancellationHandler(operation: { try await worker.value },
+                                                            onCancel: { worker.cancel() })
+        }
+        // An edit can finish while Stop is pending. Retain its new file version.
+        savedInputURLs.remove(url)
+        savedInputURLs.insert(updated.input.url)
+        draft.didSave(updated)
+        rotations[source.input.id] = draft
     }
 
     private func canSaveToPhotos(_ source: AnalyzedSource) -> Bool {
@@ -531,6 +612,9 @@ typealias ViewState<Value> = SwiftUI.State<Value>
     }
 
     func canDelete(_ source: AnalyzedSource) -> Bool {
+        #if os(iOS)
+        guard isPhotosSelection else { return false }
+        #endif
         let url = (rotation(for: source).savedSource ?? source).input.url
         return !busy && inputs.contains(url)
             && (!isPhotosSelection || (ReviewRemoval.photosLibraryAccessEnabled && assetIdentifiers[url] != nil))
@@ -636,7 +720,7 @@ func regionColor(_ id: String) -> Color {
 struct PhotoCard: View {
     let source: AnalyzedSource
     let photo: PhotoReview
-    let scale: NativeScale
+    let scale: AnalysisPreview
     let boxes: Bool
     let fromPhotos: Bool
     let rank: Int
@@ -717,7 +801,7 @@ struct PhotoCard: View {
                     }.clipped()
                 }
             }
-                .aspectRatio(thumbnail.map { CGFloat($0.width) / CGFloat($0.height) } ?? (boxTurns % 2 == 0 ? scale.aspect : 1 / scale.aspect), contentMode: .fit)
+                .aspectRatio(thumbnail.map { CGFloat($0.width) / CGFloat($0.height) } ?? (boxTurns % 2 == 0 ? CGFloat(scale.aspect) : 1 / CGFloat(scale.aspect)), contentMode: .fit)
                 .frame(maxWidth: .infinity, alignment: .center)
                 .accessibilityLabel(source.input.url.lastPathComponent)
                 .overlay(alignment: .bottomLeading) { favorite }
@@ -726,6 +810,9 @@ struct PhotoCard: View {
                 Text(source.input.url.lastPathComponent).font(.headline).lineLimit(1)
                     .help(fromPhotos ? "Selected from Photos" : source.input.url.path)
                 genres
+                if let detail = favorite.state.detail {
+                    Text(detail).font(.caption).foregroundStyle(.secondary)
+                }
                 Text("Rank within set: \(rank)/\(setSize)").font(.caption).foregroundStyle(.secondary)
                 let reviewReasons = photo.topPickReasons + photo.reasons + photo.compositionAdvisories
                 if photo.possibleMissedFocus {
@@ -748,8 +835,9 @@ struct PhotoCard: View {
                 if rotation.pendingTurns != 0 {
                     let degrees = [0, 90, 180, 90][rotation.pendingTurns]
                     let direction = rotation.pendingTurns == 3 ? "left" : "right"
-                    Label(rotation.pendingTurns == 2 ? "Rotated 180° · Unsaved" : "Rotated \(degrees)° \(direction) · Unsaved",
+                    Label(rotation.pendingTurns == 2 ? "Rotated 180° · Preview only" : "Rotated \(degrees)° \(direction) · Preview only",
                           systemImage: "rotate.left").font(.caption)
+                        .help(rotation.saveFailure ?? "This rotation is visible in the review.")
                 } else if rotationSaved {
                     Label("Rotation saved", systemImage: "checkmark.circle").font(.caption)
                 }
@@ -757,11 +845,18 @@ struct PhotoCard: View {
                 Grid(horizontalSpacing: 8, verticalSpacing: 6) {
                     GridRow {
                         Button(action: openZoom) { PhotoActionLabel("Zoom…", icon: "magnifyingglass") }
+                        #if os(iOS)
+                        if fromPhotos {
+                            Button(action: requestDelete) { PhotoActionLabel("Delete…", icon: "trash") }
+                                .disabled(!canDelete)
+                        }
+                        #else
                         Button(action: requestDelete) { PhotoActionLabel("Delete…", icon: "trash") }
                             .disabled(!canDelete)
                             .help(fromPhotos && !ReviewRemoval.photosLibraryAccessEnabled
                                   ? "Photos deletion requires a build with Photos read/write access."
                                   : "Remove this photo")
+                        #endif
                     }
                     GridRow {
                         Button(action: rotateLeft) { PhotoActionLabel("Rotate Left", icon: "rotate.left") }
@@ -772,11 +867,13 @@ struct PhotoCard: View {
                     }
                     if !fromPhotos {
                         GridRow {
+                            #if os(macOS)
                             Button {
                                 NSWorkspace.shared.activateFileViewerSelecting([source.input.url])
                             } label: {
                                 PhotoActionLabel("Show in Finder", icon: "folder")
                             }
+                            #endif
                             SaveToPhotosButton(state: photosSaveState, url: source.input.url,
                                                enabled: canRotate, save: saveToPhotos)
                         }
@@ -789,7 +886,7 @@ struct PhotoCard: View {
         }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .background(.background).clipShape(RoundedRectangle(cornerRadius:12))
-            .overlay(RoundedRectangle(cornerRadius:12).stroke(Color(nsColor:.separatorColor)))
+            .overlay(RoundedRectangle(cornerRadius:12).stroke(ReviewPalette.separator))
             .task(id: "\(previewSource.input.url)|\(previewSource.sha256)|\(rotation.pendingTurns)") {
                 thumbnail = nil
                 unavailable = false
@@ -838,18 +935,7 @@ private struct SaveToPhotosButton: View {
     }
 }
 
-// Lightweight presentation data avoids exposing image buffers to the UI model.
-struct NativeScale {
-    let aspect: CGFloat
-    let regions: [Region]
-    struct Region { let id: String; let box: [Double] }
-    init(result: AnalysisResult, index: Int) {
-        let row = result.batch.focus_rows.first { $0.path == result.sources[index].input.url.path && $0.max_dimension == 1024 }!
-        aspect = CGFloat(row.pixel_size[0])/CGFloat(row.pixel_size[1])
-        regions = row.focus.regions.map { Region(id:$0.id,box:$0.box) }
-    }
-}
-
+#if os(macOS)
 struct ReviewWindow: View {
     @ObservedObject var model: ReviewModel
     @ViewState private var boxes = true
@@ -885,7 +971,7 @@ struct ReviewWindow: View {
         .disabled(disabled)
     }
 
-    private func photoGrid(result: AnalysisResult, members: [Int], width: CGFloat) -> some View {
+    private func photoGrid(result: AnalysisReview, members: [Int], width: CGFloat) -> some View {
         let spacing: CGFloat = 18
         let columns = max(1, Int((width + spacing) / (280 + spacing)))
         let cardWidth = min(430, (width - CGFloat(columns - 1) * spacing) / CGFloat(columns))
@@ -897,7 +983,7 @@ struct ReviewWindow: View {
                         let source = result.sources[index]
                         let rotation = model.rotation(for: source)
                         PhotoCard(source: source, photo: result.photos[index],
-                            scale: NativeScale(result: result, index: index), boxes: boxes,
+                            scale: result.previews[index], boxes: boxes,
                             fromPhotos: model.isPhotosSelection, rank: offset + 1, setSize: members.count,
                             rotation: rotation, rotationSaved: model.wasRotationSaved(source),
                             rotateLeft: { model.rotateLeft(source) }, saveRotation: { model.saveRotation(source) },
@@ -981,6 +1067,7 @@ struct ReviewWindow: View {
                                 HStack {
                                     VStack(alignment:.leading,spacing:5) {
                                         Text(model.selectedSet < result.orderedGroups.count ? "Related set \(model.selectedSet+1)" : "Ungrouped photos").font(.largeTitle.bold())
+                                        Text(model.status).font(.caption).foregroundStyle(.secondary)
                                         Text("\(members.count) \(members.count == 1 ? "photo" : "photos") · Ranked for your review").foregroundStyle(.secondary)
                                     }
                                     Spacer(); Toggle("Subject boxes",isOn:$boxes).toggleStyle(.switch).fixedSize()
@@ -999,7 +1086,7 @@ struct ReviewWindow: View {
                         ContentUnavailableView {
                             Label(model.running ? "Reviewing your photos" : "A clearer view of your photos",systemImage:"photo.stack")
                         } description: {
-                            Text(model.running ? "Related sets and review suggestions will appear when analysis finishes." : "Choose up to 500 photos to find related sets and review focus and quality suggestions.")
+                            Text(model.running ? "Related sets and review suggestions will appear when analysis finishes." : "Choose up to 500 photos. Framewise automatically saves initial genres and alignment where supported.")
                         } actions: {
                             if !model.running {
                                 if model.inputs.isEmpty {
@@ -1040,7 +1127,7 @@ struct ReviewWindow: View {
                         ForEach(["validating","analyzing","matching","ranking","verifying"],id:\.self) { stage in
                             HStack {
                                 Text(timingLabel(stage)); Spacer()
-                                Text(duration(model.result?.timings?[stage] ?? 0)).monospacedDigit()
+                                Text(duration(model.result?.timings[stage] ?? 0)).monospacedDigit()
                             }.font(.caption)
                         }
                     }
@@ -1209,3 +1296,5 @@ private struct ReviewWindowReference: NSViewRepresentable {
         openWindow(id: "help")
     }
 }
+
+#endif

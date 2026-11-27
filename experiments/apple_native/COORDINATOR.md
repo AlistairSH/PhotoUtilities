@@ -61,6 +61,11 @@ features. The device builds and runtime availability still require full-Xcode an
 physical-device validation. Keep accepted production behavior until those gates
 and broader integration checks pass.
 
+Framewise uses `analyzeForReview` to return validated card geometry, ranked
+sets, source versions and scene suggestions. This path releases the ranking
+batch and skips detailed pair diagnostics and policy JSON serialization. The
+`analyze` API remains available for full evidence and diagnostic replay.
+
 ## Build and run
 
 Build OpenCV and SIFTBridge using its existing instructions, then use the resulting
@@ -143,6 +148,6 @@ has no Python dynamic dependency. The final binary SHA-256 is
 `f1c0d772b1fa79af94955f37e799d3c564b50264c26bf27addf76052c00048fa`.
 
 [Framewise](UI.md) uses the coordinator for files and images selected with the
-system Photos picker. The coordinator reads source files and returns optional
-per-phase and total timings. Confirmed deletion is handled separately by the
-app. Saved reviews and mobile validation remain open.
+system Photos picker. The coordinator returns per-phase and total timings.
+The app handles writeback and confirmed deletion after analysis. Saved reviews
+and physical-device validation remain open.

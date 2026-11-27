@@ -105,17 +105,24 @@ public struct ReviewBatch: Codable, Sendable {
         }
         let partition = groups.flatMap(\.members)+unmatched
         guard partition.count == images.count, Set(partition) == Set(images.indices), groups.allSatisfy({$0.members.count > 1}) else { throw ReviewError.invalid("Invalid group partition") }
-        var pairKeys = Set<String>()
+        var pairKeys = Set<Int>()
         for p in pairs {
             guard p.a >= 0, p.a < p.b, p.b < images.count, ["likely","potential","unmatched"].contains(p.level),
-                  pairKeys.insert("\(p.a)/\(p.b)").inserted else { throw ReviewError.invalid("Invalid direct pair") }
+                  pairKeys.insert(p.a * images.count + p.b).inserted else { throw ReviewError.invalid("Invalid direct pair") }
         }
         guard pairs.count == images.count*(images.count-1)/2 else { throw ReviewError.invalid("Incomplete pair evidence") }
     }
 }
-public enum ReviewError: Error { case invalid(String) }
+public enum ReviewError: LocalizedError {
+    case invalid(String)
 
-func jsonObject<T: Encodable>(_ value: T) -> Any { try! JSONSerialization.jsonObject(with:JSONEncoder().encode(value)) }
+    public var errorDescription: String? {
+        switch self {
+        case let .invalid(message): message
+        }
+    }
+}
+
 func present(_ value: Any?) -> Any { value ?? NSNull() }
 
 public extension ReviewImage {

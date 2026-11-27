@@ -5,10 +5,10 @@ by a small exception-safe C ABI over pinned **OpenCV 4.11.0** C++. Its applicati
 runtime has no Python, shell processes, networking, filesystem or Photos-library
 access. The CLI and Python comparison scripts are separate macOS research tools.
 
-The Swift package declares macOS 14 / iOS 17 (including iPadOS). **Only arm64 macOS
-has been compiled and run here.** Full Xcode, iOS SDKs and physical-device validation
-are unavailable on this host. The XCFramework build path below is prepared, not
-claimed as a successful device build.
+The Swift package declares macOS 14 / iOS 17 (including iPadOS). The Framewise
+app targets require macOS 27 or iOS/iPadOS 27. The Mac app and arm64 iOS Simulator
+metadata checks have been built and run locally. Physical-device validation
+remains pending.
 
 ## API
 
@@ -135,3 +135,42 @@ NativeSIFT product remains independently usable.
 Use the [project build instructions](../../../README.md#build-and-run) to make a
 locally signed bundle with Photos deletion enabled. See the
 [app guide](../UI.md) for behavior and validation.
+
+## Framewise for iPhone and iPad
+
+The universal iOS 27 app target lives in `FramewiseMobile.xcodeproj`. Build and
+stage the OpenCV XCFramework using the Apple XCFramework steps above. Pass
+`--mobile-only` to both scripts to build and stage only the iOS slices. Then open
+`SIFTBridge/FramewiseMobile.xcodeproj` **inside the staged tree**. That copy
+contains the local Swift package and the XCFramework the project needs.
+Use full Xcode with an iOS 27 SDK and choose an iPhone or iPad destination for
+the Framewise scheme. To install on a device, select your signing team and a
+unique bundle identifier. The project uses a development identifier by default.
+
+```sh
+xcodebuild -project /absolute/path/to/staged/SIFTBridge/FramewiseMobile.xcodeproj \
+  -scheme Framewise -destination 'generic/platform=iOS Simulator' \
+  CODE_SIGNING_ALLOWED=NO build
+```
+
+**Choose Files** opens the native multi-select Files picker. The iPhone review
+uses one column and a set picker. iPad uses a sidebar and adaptive grid when
+space allows. Scanner code, controls and settings are excluded from this target.
+Files selections use the shared lossless metadata writer. JPEG, PNG,
+single-image classic TIFF and PSD support embedded Favorites and genre keywords
+when Framewise can verify the update. The writer coordinates with the file provider,
+stages and verifies the candidate, preserves unrelated metadata and encoded pixels,
+and atomically replaces the selected original. A denied write, changed source,
+unsupported format or unsafe layout leaves the original intact. RAW and HEIC/HEIF
+keep Favorite and genre changes for the review. Existing saved genre labels stay visible when removal
+fails. **Save to Photos** imports the selected original and verifies genre keywords
+when Photos access allows it. Library items use PhotoKit for native Favorites and
+keywords. Framewise automatically saves suggested genres and confident alignment
+where supported. Alignment can be saved separately for compatible JPEG, PNG,
+TIFF and HEIC/HEIF files or editable Photos assets. Scan status reports saved,
+preview-only, and unverified changes. Framewise remembers explicitly dismissed
+genres on this device by file location or Photos asset ID.
+
+Verify both layouts in Simulator and test local and iCloud Files selections,
+Photos permissions and edits, RAW decoding, and large-batch cancellation on a
+physical device before distribution.

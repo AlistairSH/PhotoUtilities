@@ -22,7 +22,7 @@ if FileManager.default.fileExists(atPath:frameworkURL.path) {
 }
 let package = Package(name:"NativeSIFTBridge",platforms:[.macOS(.v14),.iOS(.v17)],
     products:[.library(name:"NativeSIFT",targets:["NativeSIFT"]),.library(name:"NativePhotoAnalysis",targets:["NativePhotoAnalysis"]),.executable(name:"native-sift",targets:["native-sift"]),.executable(name:"Framewise",targets:["Framewise"])],
-    dependencies:[.package(path:"..")],
+    dependencies:[.package(name:"apple_native",path:"..")],
     targets: binaryTargets + [
         .target(name:"CSIFT",dependencies:dependencies,publicHeadersPath:"include",cxxSettings:cSettings,linkerSettings:linkSettings),
         .target(name:"NativeSIFT",dependencies:["CSIFT"]),

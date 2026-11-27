@@ -1,6 +1,6 @@
 # PhotoUtilities project status
 
-Updated November 8, 2026. [README.md](README.md) covers Framewise usage and builds.
+Updated November 27, 2026. [README.md](README.md) covers Framewise usage and builds.
 [CLI.md](CLI.md) covers scanner and batch workflows. [AGENTS.md](AGENTS.md) governs
 development. Earlier decisions are preserved in [project history](https://github.com/AlistairSH/PhotoUtilities/blob/8809e8118783bd1a15513edbd9f02f68adee305c/experiments/PROJECT_HISTORY_20261017.md).
 
@@ -21,20 +21,38 @@ PhotoKit access, including RAW files that Photos accepts.
 
 Framewise requires macOS 27. Both review flows use local Vision classification
 to suggest zero or more scene genres. Reviewers can add and remove labels.
-Verified disk writes use embedded IPTC Keywords, and Photos selections use
-native keywords on the selected asset. Unsupported files retain labels for
-the review only.
+Verified disk writes use embedded keywords, and Photos selections use
+native keywords on the selected asset. The review automatically saves confident
+alignment and suggested genres when storage permits and reports saved,
+preview-only and unverified changes. Cancelling leaves committed edits in place. The app
+remembers genre dismissals locally by file location or Photos asset ID. It
+reads file Favorites from embedded metadata.
 
-The Mac app has an Image Capture scanner source, an optional local SANE backend, and can queue several
+The Mac app uses Image Capture or optional local SANE and can queue several
 sheets for one review. Framewise saves sheet masters and extracted TIFFs in
 Downloads by default. Its Polaroid path keeps uncorrected crops and applies the
 CLI tone and channel curve in native code. The scanner panel uses separate
-date-stamped output folders. CLI acquisition IDs and SQLite job history apply
+date-stamped output folders. Capture can be stopped and has a timeout. The panel
+shows where to find any retained output after a failure. CLI acquisition IDs and SQLite job history apply
 to the CLI workflow. Native scanner hardware validation remains pending.
 
-Reviews live in memory for the session. Saved reviews and device validation remain
-open. See [the app guide](experiments/apple_native/UI.md) and
+Reviews live in memory for the session. The apps use compact results, while the
+standalone diagnostic API retains full evidence. Saved reviews and device
+validation remain open. See [the app guide](experiments/apple_native/UI.md) and
 [coordinator validation](experiments/apple_native/COORDINATOR.md).
+
+## Framewise for iPhone and iPad
+
+The `framewise-iDevice` branch adds a universal iOS/iPadOS 27 target with native
+Files and Photos pickers, adaptive review layouts and no scanner controls.
+Favorites and genre keywords use the shared verified embedded writer for supported
+Files originals. Writes coordinate with file providers and preserve encoded image
+data, unrelated metadata and filesystem attributes. RAW, HEIC/HEIF, unsupported
+layouts and provider permission failures can keep Favorite and genre changes
+review-only. A failed removal retains the last known saved genre label. Files
+and Photos also support automatic rotation saves where the source permits. The
+arm64 Simulator build passed. Physical-device and iCloud/provider round-trip
+validation remain pending.
 
 ## PhotoUtilities scanner and batch CLI
 

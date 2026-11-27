@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import ImageCaptureCore
 import ImageIO
 import SwiftUI
@@ -113,7 +114,34 @@ final class ScannerBatch: NSObject, ObservableObject, ICDeviceBrowserDelegate, I
     private var scanner: ICScannerDevice?
     private var scanFolder: URL?
     private var scanFiles: [URL] = []
+    private var openingNative = false
     private var waitingForFlatbed = false
+    private var scanningNative = false
+    private var nativeDeadline: Task<Void, Never>?
+    private var closingNative: Set<ObjectIdentifier> = []
+    private var saneWorker: Task<URL, Error>?
+    @Published private var stoppingSANE = false
+    @Published private(set) var recoveryFolder: URL?
+
+    var canStopCapture: Bool { scanner != nil || (saneWorker != nil && !stoppingSANE) }
+
+    func stopCapture() {
+        if scanner != nil {
+            finishNative("Scan stopped.", interrupted: true)
+        } else if let saneWorker, !stoppingSANE {
+            stoppingSANE = true
+            showStatus("Stopping SANE scan…")
+            saneWorker.cancel()
+        }
+    }
+
+    private func setNativeDeadline(_ duration: Duration, message: String) {
+        nativeDeadline?.cancel()
+        nativeDeadline = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: duration) } catch { return }
+            self?.finishNative(message, interrupted: true)
+        }
+    }
     private var captureDate = Date()
 
     func browse(_ enabled: Bool) {
@@ -157,6 +185,10 @@ final class ScannerBatch: NSObject, ObservableObject, ICDeviceBrowserDelegate, I
 
     func captureNative(_ device: ICScannerDevice) {
         guard !busy else { return }
+        guard !closingNative.contains(ObjectIdentifier(device)) else {
+            showStatus("The previous scanner session is still closing. Try again shortly or reconnect the scanner.", isError: true)
+            return
+        }
         if folder == nil { chooseFolder() }
         guard folder != nil else { return }
         let temporary = FileManager.default.temporaryDirectory
@@ -169,9 +201,12 @@ final class ScannerBatch: NSObject, ObservableObject, ICDeviceBrowserDelegate, I
         scanFiles = []
         captureDate = Date()
         scanner = device
+        openingNative = true
         busy = true
+        recoveryFolder = nil
         showStatus("Connecting to scanner…")
         device.delegate = self
+        setNativeDeadline(.seconds(30), message: "Timed out connecting to the scanner.")
         device.requestOpenSession()
     }
 
@@ -195,16 +230,27 @@ final class ScannerBatch: NSObject, ObservableObject, ICDeviceBrowserDelegate, I
     }
 
     func didRemove(_ device: ICDevice) {
-        if scanner === device { finishNative("The scanner disconnected.") }
+        closingNative.remove(ObjectIdentifier(device))
+        if scanner === device { finishNative("The scanner disconnected.", sessionEnded: true, interrupted: true) }
     }
 
     func device(_ device: ICDevice, didCloseSessionWithError error: Error?) {
-        if scanner === device { finishNative(error?.localizedDescription ?? "The scanner session closed.") }
+        closingNative.remove(ObjectIdentifier(device))
+        if scanner === device {
+            finishNative(error?.localizedDescription ?? "The scanner session closed.", sessionEnded: true, interrupted: true)
+        }
     }
 
     func device(_ device: ICDevice, didOpenSessionWithError error: Error?) {
-        guard let scanner, scanner === device else { return }
-        if let error { finishNative(error.localizedDescription); return }
+        guard let scanner, scanner === device else {
+            let id = ObjectIdentifier(device)
+            if closingNative.contains(id) {
+                if error == nil { device.requestCloseSession() } else { closingNative.remove(id) }
+            }
+            return
+        }
+        openingNative = false
+        if let error { finishNative(error.localizedDescription, sessionEnded: true); return }
         guard scanner.availableFunctionalUnitTypes.contains(NSNumber(value: ICScannerFunctionalUnitType.flatbed.rawValue))
         else { finishNative("This workflow needs a flatbed scanner."); return }
         waitingForFlatbed = true
@@ -229,6 +275,8 @@ final class ScannerBatch: NSObject, ObservableObject, ICDeviceBrowserDelegate, I
         device.documentUTI = UTType.tiff.identifier
         device.downloadsDirectory = scanFolder
         showStatus("Scanning with Image Capture…")
+        scanningNative = true
+        setNativeDeadline(.seconds(600), message: "Image Capture did not finish within 10 minutes.")
         device.requestScan()
     }
 
@@ -240,23 +288,47 @@ final class ScannerBatch: NSObject, ObservableObject, ICDeviceBrowserDelegate, I
         if scanner === device { finishNative(error?.localizedDescription) }
     }
 
-    private func finishNative(_ error: String?) {
-        let device = scanner
+    private func finishNative(_ error: String?, sessionEnded: Bool = false, interrupted: Bool = false) {
+        guard let device = scanner, let directory = scanFolder else { return }
         let files = scanFiles
-        let directory = scanFolder
+        let wasOpening = openingNative
+        let wasScanning = scanningNative
         scanner = nil
         scanFiles = []
         scanFolder = nil
+        openingNative = false
         waitingForFlatbed = false
-        device?.requestCloseSession()
-        let cleanup = { if let directory { Self.removeEmptyCaptureFolder(directory) } }
-        if !files.isEmpty {
-            prepare(files, layout: layout, date: captureDate, capturedIn: directory, cleanup: cleanup)
-        } else {
-            cleanup()
-            showStatus(error ?? "The scanner didn’t return a sheet.", isError: true)
-            busy = false
+        scanningNative = false
+        nativeDeadline?.cancel()
+        nativeDeadline = nil
+        if !sessionEnded {
+            closingNative.insert(ObjectIdentifier(device))
+            if interrupted && wasScanning { device.cancelScan() }
+            // If opening is still in flight, its callback closes the session.
+            if !wasOpening { device.requestCloseSession() }
         }
+        completeNativeCapture(files, in: directory, error: error, mayStillWrite: interrupted && wasScanning)
+    }
+
+    func completeNativeCapture(_ files: [URL], in directory: URL, error: String?, mayStillWrite: Bool) {
+        if let error {
+            reportCaptureFailure(error, in: directory, keepDirectory: mayStillWrite)
+        } else if files.isEmpty {
+            reportCaptureFailure("The scanner didn’t return a sheet.", in: directory)
+        } else {
+            prepare(files, layout: layout, date: captureDate, capturedIn: directory) {
+                Self.removeEmptyCaptureFolder(directory)
+            }
+        }
+    }
+
+    private func reportCaptureFailure(_ message: String, in directory: URL, keepDirectory: Bool = false) {
+        if !keepDirectory { Self.removeEmptyCaptureFolder(directory) }
+        let retained = FileManager.default.fileExists(atPath: directory.path)
+        recoveryFolder = retained ? directory : nil
+        showStatus(retained ? "\(message) Any scanner output is retained in \(directory.path)." : message,
+                   isError: message != "Scan stopped.")
+        busy = false
     }
 
     @Published private(set) var sheets = 0
@@ -274,6 +346,7 @@ final class ScannerBatch: NSObject, ObservableObject, ICDeviceBrowserDelegate, I
     private var destinationScoped = false
 
     func stop() {
+        stopCapture()
         browse(false)
         if destinationScoped { folder?.stopAccessingSecurityScopedResource() }
         destinationScoped = false
@@ -313,27 +386,31 @@ final class ScannerBatch: NSObject, ObservableObject, ICDeviceBrowserDelegate, I
         let layout = layout
         let date = Date()
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("FramewiseSANE-\(UUID())")
+        recoveryFolder = nil
         busy = true
         showStatus("Scanning via SANE · \(options.resolution) dpi · \(options.mode.title) · \(options.format.rawValue.uppercased())…")
+        let worker = Task.detached(priority: .userInitiated) {
+            try Self.runSANE(executable: executable, in: directory, options: options)
+        }
+        saneWorker = worker
         Task { @MainActor in
+            defer { saneWorker = nil; stoppingSANE = false }
             do {
-                let file = try await Task.detached(priority: .userInitiated) {
-                    try Self.runSANE(executable: executable, in: directory, options: options)
-                }.value
+                let file = try await worker.value
+                guard !worker.isCancelled else { throw CancellationError() }
                 prepare([file], layout: layout, date: date, capturedIn: directory) {
                     Self.removeEmptyCaptureFolder(directory)
                 }
             } catch {
-                busy = false
-                showStatus(error.localizedDescription, isError: true)
-                Self.removeEmptyCaptureFolder(directory)
+                reportCaptureFailure(worker.isCancelled ? "Scan stopped." : error.localizedDescription, in: directory)
             }
         }
     }
 
     private static func removeEmptyCaptureFolder(_ folder: URL) {
-        if (try? FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty) == true {
-            try? FileManager.default.removeItem(at: folder)
+        // A driver may still deliver a file. Only remove an empty directory.
+        folder.withUnsafeFileSystemRepresentation { path in
+            if let path { _ = rmdir(path) }
         }
     }
 
@@ -342,23 +419,12 @@ final class ScannerBatch: NSObject, ObservableObject, ICDeviceBrowserDelegate, I
         try manager.createDirectory(at: directory, withIntermediateDirectories: false,
                                     attributes: [.posixPermissions: 0o700])
         let inspection = directory.appendingPathComponent("devices.txt")
-        func run(_ arguments: [String], stdout: FileHandle) throws {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: executable)
-            process.arguments = arguments
-            process.standardOutput = stdout
-            process.standardError = FileHandle.nullDevice
-            try process.run()
-            process.waitUntilExit()
-            guard process.terminationStatus == 0 else {
-                throw ScanCaptureError.sane("SANE exited with status \(process.terminationStatus). Check that the scanner is connected and not open in another app.")
-            }
-        }
         try Data().write(to: inspection, options: .withoutOverwriting)
         defer { try? manager.removeItem(at: inspection) }
         let log = try FileHandle(forWritingTo: inspection)
         defer { try? log.close() }
-        try run(["--formatted-device-list=%d\t%m%n"], stdout: log)
+        try ScannerCommand.run(executable, arguments: ["--formatted-device-list=%d\t%m%n"], stdout: log,
+                               timeout: .seconds(30), operation: "SANE scanner discovery")
         let devices = try String(contentsOf: inspection, encoding: .utf8).split(whereSeparator: \.isNewline)
         let lide = devices.filter { $0.split(separator: "\t", maxSplits: 1).last?.localizedCaseInsensitiveContains("LiDE 400") == true }
         let choices = lide.isEmpty ? devices : lide
@@ -366,17 +432,12 @@ final class ScannerBatch: NSObject, ObservableObject, ICDeviceBrowserDelegate, I
             throw ScanCaptureError.sane(choices.isEmpty ? "SANE found no scanner." : "Connect only the SANE scanner you want to use.")
         }
         let file = directory.appendingPathComponent("Sheet").appendingPathExtension(options.format.rawValue)
-        do {
-            try run(["--device-name", String(device), "--source", "Flatbed", "--mode", options.mode.rawValue,
-                     "--resolution", String(options.resolution), "--format=\(options.format.rawValue)", "--output-file", file.path], stdout: .nullDevice)
-            try verifyCapture(file, options: options)
-            return file
-        } catch {
-            if manager.fileExists(atPath: file.path) {
-                throw ScanCaptureError.sane("\(error.localizedDescription) The scanner’s file is still at \(file.path).")
-            }
-            throw error
-        }
+        try ScannerCommand.run(executable, arguments: [
+            "--device-name", String(device), "--source", "Flatbed", "--mode", options.mode.rawValue,
+            "--resolution", String(options.resolution), "--format=\(options.format.rawValue)", "--output-file", file.path
+        ], stdout: .nullDevice, timeout: .seconds(600), operation: "SANE capture")
+        try verifyCapture(file, options: options)
+        return file
     }
 
     private static func verifyCapture(_ file: URL, options: SANEOptions) throws {
@@ -400,6 +461,7 @@ final class ScannerBatch: NSObject, ObservableObject, ICDeviceBrowserDelegate, I
         guard folder != nil else { return }
         let panel = NSOpenPanel()
         panel.title = "Choose a scanned sheet"
+        panel.directoryURL = recoveryFolder
         panel.allowedContentTypes = [.tiff, .jpeg, .png]
         guard panel.runModal() == .OK, let url = panel.url else { return }
         let scoped = url.startAccessingSecurityScopedResource()
@@ -454,6 +516,41 @@ final class ScannerBatch: NSObject, ObservableObject, ICDeviceBrowserDelegate, I
     }
 
 
+}
+
+// Runs on the capture worker so a stalled subprocess never blocks the panel.
+enum ScannerCommand {
+    static func run(_ executable: String, arguments: [String], stdout: FileHandle,
+                    timeout: Duration, operation: String) throws {
+        try Task.checkCancellation()
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        process.standardOutput = stdout
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        let clock = ContinuousClock()
+        let deadline = clock.now + timeout
+        while process.isRunning {
+            if Task.isCancelled || clock.now >= deadline {
+                process.terminate()
+                let graceDeadline = clock.now + .seconds(2)
+                while process.isRunning && clock.now < graceDeadline {
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+                if process.isRunning { _ = kill(process.processIdentifier, SIGKILL) }
+                process.waitUntilExit()
+                try Task.checkCancellation()
+                throw ScanCaptureError.sane("\(operation) timed out. Check the scanner connection and try again.")
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        process.waitUntilExit()
+        try Task.checkCancellation()
+        guard process.terminationStatus == 0 else {
+            throw ScanCaptureError.sane("\(operation) exited with status \(process.terminationStatus). Check that the scanner is connected and available.")
+        }
+    }
 }
 
 private enum ScanCaptureError: LocalizedError {
@@ -520,9 +617,15 @@ struct ScannerPanel: View {
                 .foregroundStyle(batch.statusIsError ? Color.red : Color.primary)
                 .lineLimit(nil)
                 .fixedSize(horizontal: false, vertical: true)
+            if let recoveryFolder = batch.recoveryFolder {
+                Button("Reveal Capture Folder") {
+                    NSWorkspace.shared.activateFileViewerSelecting([recoveryFolder])
+                }
+            }
             Text("\(batch.sheets) sheets · \(batch.photos.count) photos").foregroundStyle(.secondary)
             HStack {
                 Button("Close") { dismiss() }.disabled(batch.busy)
+                if batch.canStopCapture { Button("Stop Capture", action: batch.stopCapture) }
                 Spacer()
                 Button("Review Photos") {
                     if let folder = batch.folder {

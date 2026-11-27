@@ -24,9 +24,10 @@ includes the [SIFT gate](SIFT_GATE.md), [geometry gate](GEOMETRY_GATE.md),
 
 Swift 5.9+ package manifest; build with Apple Command Line Tools or Xcode and a
 macOS 15+ SDK for the inherited aesthetics API. Base Vision analysis targets
-macOS 14 / iOS 17; `--tiers` evidence needs macOS 15. Actual validation was macOS
-only. The library avoids AppKit and process execution; iOS/iPadOS device builds,
-thermal behavior and memory remain unverified. CLI executables are macOS harnesses.
+macOS 14 / iOS 17. The macOS harness needs macOS 15 for `--tiers` evidence.
+The library avoids AppKit and process execution. Framewise has an arm64 iOS
+Simulator build. Physical-device behavior, thermal performance and memory remain
+unverified. CLI executables are macOS harnesses.
 
 From the repository root:
 
@@ -187,6 +188,6 @@ of [the geometry gate](GEOMETRY_GATE.md) for checksum binding and results.
 The separate [SIFTBridge package](SIFTBridge/README.md) builds a Swift-facing,
 statically linked OpenCV SIFT implementation. The macOS 151-image / 11,325-pair
 replay matches accepted SIFT evidence and grouping. The base package still builds
-without OpenCV; opt into the separate package explicitly. Native iOS/iPadOS is the
-design target, but this host lacks full Xcode/iOS SDKs and no device build is
-claimed. See [SIFT_GATE.md](SIFT_GATE.md) for measured scope and the next gate.
+without OpenCV; opt into the separate package explicitly. The mobile app uses the staged iOS XCFramework. See
+[the mobile build instructions](SIFTBridge/README.md#framewise-for-iphone-and-ipad)
+and [SIFT_GATE.md](SIFT_GATE.md) for measured scope and the next gate.

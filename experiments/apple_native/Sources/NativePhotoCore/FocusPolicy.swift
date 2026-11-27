@@ -52,7 +52,7 @@ public enum FocusPolicy {
                 guard let match = match, best >= 0.5, lowDetail(match) else { continue }
                 let reason = (k == "attention" ? "\(r.id) is an uncertain attention-only focus fallback; subject identity is unknown. " : "") + "\(r.id) has less measured detail than outside pixels in both metrics at both resolutions."
                 cues.append(["region":r.id,"box":r.box,"matching_region_2048":match.id,
-                             "ratios_1024":jsonObject(r.smoothed!.region_to_outside),"ratios_2048":jsonObject(match.smoothed!.region_to_outside),"reason":reason])
+                             "ratios_1024":r.smoothed!.region_to_outside.mapValues { present($0) },"ratios_2048":match.smoothed!.region_to_outside.mapValues { present($0) },"reason":reason])
             }
             let priority = ["faces":0,"people":1,"animals":2,"objectness":3,"attention":4]
             cues = cues.enumerated().sorted { a,b in let ka = priority[kind(a.element["region"] as! String)]!, kb = priority[kind(b.element["region"] as! String)]!

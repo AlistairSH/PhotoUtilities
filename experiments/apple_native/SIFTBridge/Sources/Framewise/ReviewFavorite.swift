@@ -61,6 +61,8 @@ enum PhotosFavorite {
         try await PHPhotoLibrary.shared().performChanges {
             PHAssetChangeRequest(for: asset).isFavorite = favorite
         }
+        guard let updated = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject,
+              updated.isFavorite == favorite else { throw FavoriteError.verification }
         // PhotoKit may advance modificationDate for a property edit. Keep the rotation
         // baseline current only when there was no known intervening edit before ours.
         return wasCurrent ? Date() : nil
@@ -68,12 +70,12 @@ enum PhotosFavorite {
 }
 
 enum FavoriteError: LocalizedError {
-    case photosUnavailable, fileChanged
+    case photosUnavailable, verification
 
     var errorDescription: String? {
         switch self {
         case .photosUnavailable: "This photo is unavailable or Photos doesn’t allow Framewise to change its Favorite."
-        case .fileChanged: "The file changed since it was analyzed. Scan again before changing its Favorite."
+        case .verification: "Framewise couldn’t verify the saved Favorite in Photos."
         }
     }
 }

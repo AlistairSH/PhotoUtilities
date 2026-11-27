@@ -64,7 +64,9 @@ struct PhotoZoom: View {
             }
             .background(.black.opacity(0.12))
         }
+        #if os(macOS)
         .frame(minWidth: 760, idealWidth: 950, minHeight: 520, idealHeight: 650)
+        #endif
         .task {
             do {
                 let loaded = try await Thumbnails.shared.image(url: source.input.url,

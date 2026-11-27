@@ -18,7 +18,7 @@ func mustFail(_ message: String, operation: () throws -> Void) throws {
 
 func hash(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
 func hash(_ url: URL) throws -> String { try hash(Data(contentsOf: url)) }
-func load(_ url: URL) throws -> FileFavorite.Snapshot { try FileFavorite.load(url, expectedDigest: hash(url)) }
+func load(_ url: URL) -> FileFavorite.Snapshot { FileFavorite.load(url) }
 func write(_ favorite: Bool, _ url: URL) throws {
     let checksum = try FileFavorite.write(favorite, to: url, expectedDigest: hash(url))
     try require(hash(url) == checksum, "Review checksum did not follow replacement")
@@ -108,7 +108,7 @@ func protectedBytes(_ d: Data, ext: String) throws -> [Data] {
     throw CheckFailure(message: "Missing encoded payload in \(ext) fixture")
 }
 
-let legacyPacket = """
+let embeddedPacket = """
 <r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
        xmlns:d="http://purl.org/dc/elements/1.1/" xmlns:custom="urn:test">
   <r:Description r:about="" custom:label="Portrait">
@@ -119,6 +119,35 @@ let legacyPacket = """
 """
 
 func checkFavorites(in folder: URL) throws {
+    do {
+        // Preserve arbitrary XMP while editing escaped text and empty containers.
+        let arbitrary = "<c:value xmlns:c=\"urn:custom\" c:attribute='a &amp; b'><![CDATA[<keep/>]]><!--keep--><?keep data?></c:value>"
+        let packet = Data("""
+            <?xpacket begin=""?><r:RDF xmlns:r="\(FavoriteXMP.rdf)" xmlns:d="\(FavoriteXMP.dc)">
+            <r:Description r:about="">\(arbitrary)<d:subject><r:Bag><r:li>A &amp; B</r:li><r:li>Street</r:li></r:Bag></d:subject></r:Description>
+            <r:Description r:about="other"><d:subject><r:Bag><r:li>Street</r:li></r:Bag></d:subject></r:Description>
+            </r:RDF><?xpacket end="w"?>
+            """.utf8)
+        let xmp = try FavoriteXMP(packet)
+        _ = try xmp.updateKeywords(adding: ["Architecture & Real Estate", "<nature>"], removing: ["Street"])
+        let xmpReopened = try FavoriteXMP(xmp.data)
+        try require(Set(xmpReopened.keywords()) == ["A & B", "Architecture & Real Estate", "<nature>"], "XMP escaping or keyword removal failed")
+        let serialized = String(decoding: xmp.data, as: UTF8.self)
+        try require(serialized.contains("CDATA") && serialized.contains("keep") && serialized.contains("other"), "Unrelated structured XMP disappeared")
+        try require(serialized.contains(arbitrary), "Portable XMP parser rewrote unrelated metadata bytes")
+        let empty = try FavoriteXMP(Data("<r:RDF xmlns:r=\"\(FavoriteXMP.rdf)\"/>".utf8))
+        _ = try empty.update(favorite: true)
+        try require(FavoriteXMP(empty.data).hasFavorite(), "Empty RDF insertion failed")
+        for invalid in [
+            "<r:RDF xmlns:r='\(FavoriteXMP.rdf)' xmlns:s='\(FavoriteXMP.rdf)'><r:Description r:about='other' s:about=''/></r:RDF>",
+            "<r:RDF xmlns:r='\(FavoriteXMP.rdf)'><unbound:child/></r:RDF>"
+        ] {
+            try mustFail("Ambiguous XMP namespaces were accepted") { _ = try FavoriteXMP(Data(invalid.utf8)) }
+        }
+        try mustFail("XML entity declaration was accepted") {
+            _ = try FavoriteXMP(Data("<!DOCTYPE x [<!ENTITY bad SYSTEM 'file:///etc/passwd'>]><x/>".utf8))
+        }
+    }
     let keywords = ["Keep me", "Framewise:Favorite-ish", "framewise:favorite"]
     for (ext, type) in [("jpg", UTType.jpeg), ("png", .png), ("tif", .tiff), ("psd", nil)] {
         for initiallyFavorite in [false, true] {
@@ -151,7 +180,7 @@ func checkFavorites(in folder: URL) throws {
                                 "Lost GPS or orientation")
                 }
             }
-            try require(!FileManager.default.fileExists(atPath: FileFavorite.sidecarURL(file).path), "Created a sidecar")
+            try require(!FileManager.default.fileExists(atPath: file.appendingPathExtension("xmp").path), "Created a sidecar")
         }
     }
 
@@ -194,39 +223,121 @@ func checkFavorites(in folder: URL) throws {
                 ["Keep me", "Architecture & Real Estate", FileFavorite.keyword].allSatisfy(reopened.existing.contains),
                 "Explicit removal did not remove a pre-existing genre while preserving other keywords")
 
-    let jpeg = folder.appendingPathComponent("legacy.jpg")
-    let sidecar = FileFavorite.sidecarURL(jpeg)
-    try makeImage(jpeg, .jpeg)
-    let old = Data(legacyPacket.utf8)
-    try old.write(to: sidecar)
-    let before = try hash(jpeg)
-    let migrated = try load(jpeg)
-    try require(migrated.isFavorite && !migrated.sessionOnly && migrated.updatedDigest != nil && migrated.note != nil,
-                "Favorite did not migrate and report the retained companion: \(migrated)")
-    try require(hash(jpeg) != before && Data(contentsOf: sidecar) == old, "Migration changed the companion")
-    try write(false, jpeg)
-    try require(!load(jpeg).isFavorite, "A retained sidecar resurrected a removed Favorite")
-    try require(Data(contentsOf: sidecar) == old, "Removal edited the companion")
-    let externallyEdited = Data(legacyPacket.replacingOccurrences(of: "Original title", with: "Revised title").utf8)
-    try externallyEdited.write(to: sidecar)
-    try require(!load(jpeg).isFavorite, "An unrelated sidecar edit resurrected a removed Favorite")
-    try write(true, jpeg)
-    try require(load(jpeg).isFavorite, "Favorite did not survive reopening")
+    let noChange = try FileFavorite.updateGenres(adding: ["Architecture & Real Estate"], removing: [],
+                                                 to: genreFile, expectedDigest: reopened.digest)
+    try require(noChange.failure == nil && noChange.digest == reopened.digest && noChange.keywords == reopened.existing,
+                "A no-op review edit did not return the existing keywords and digest")
+    let combined = try FileFavorite.updateGenres(adding: ["Macro"], removing: ["Architecture & Real Estate"],
+                                                 to: genreFile, expectedDigest: noChange.digest)
+    let combinedKeywords = try FileFavorite.readKeywords(genreFile, expectedDigest: combined.digest)
+    try require(combined.failure == nil && combined.keywords == combinedKeywords &&
+                combined.keywords.contains("Macro") && !combined.keywords.contains("Architecture & Real Estate"),
+                "The review edit did not return the verified keyword state")
+    try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: genreFile.path)
+    let denied = try FileFavorite.updateGenres(adding: [], removing: ["Macro"], to: genreFile, expectedDigest: combined.digest)
+    try require(denied.failure != nil && denied.digest == combined.digest && denied.keywords == combined.keywords &&
+                hash(genreFile) == combined.digest, "Denied review edit did not retain the known persisted keywords")
+    try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: genreFile.path)
 
-    let suppression = folder.appendingPathComponent("old-removal.jpg")
-    try makeImage(suppression, .jpeg, keywords: ["Keep me", FileFavorite.keyword])
-    let suppressionPacket = Data("""
-        <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
-                 xmlns:f="urn:framewise:metadata:1.0">
-          <rdf:Description rdf:about=""><f:EmbeddedFavoriteRemoved>True</f:EmbeddedFavoriteRemoved></rdf:Description>
-        </rdf:RDF>
-        """.utf8)
-    try suppressionPacket.write(to: FileFavorite.sidecarURL(suppression))
-    let cleared = try load(suppression)
-    try require(!cleared.isFavorite && cleared.updatedDigest != nil, "Old removal did not migrate")
-    try write(true, suppression)
-    try require(load(suppression).isFavorite && Data(contentsOf: FileFavorite.sidecarURL(suppression)) == suppressionPacket,
-                "Old removal overrode a later explicit Favorite")
+    // Seed the legacy records independently of the production writer.
+    let genreToRemove = "Street"
+    let retainedKeyword = "Keep this"
+    let caption = Data("Preserve caption".utf8)
+    let iim = Data([0x1c, 2, 120, 0, UInt8(caption.count)]) + caption
+        + [genreToRemove, retainedKeyword].reduce(into: Data()) { bytes, keyword in
+            bytes += Data([0x1c, 2, 25, 0, UInt8(keyword.utf8.count)]) + Data(keyword.utf8)
+        }
+    let resource = Data("8BIM".utf8) + Data([4, 4, 0, 0, 0, 0, 0, UInt8(iim.count)])
+        + iim + Data(repeating: 0, count: iim.count % 2)
+    for (ext, packed) in [("psd", false), ("tif", false), ("tif", true)] {
+        let file = folder.appendingPathComponent("legacy-keyword-\(packed).\(ext)")
+        if ext == "psd" {
+            try makePSD(file)
+            var fixture = try Data(contentsOf: file)
+            fixture.replaceSubrange(30..<34, with: Data([0, 0, 0, UInt8(resource.count)]) + resource)
+            try fixture.write(to: file)
+        } else {
+            try makeImage(file, .tiff)
+            var fixture = try Data(contentsOf: file)
+            let little = fixture[0] == 0x49
+            func number(_ value: Int, _ size: Int) -> Data {
+                Data((0..<size).map { UInt8(truncatingIfNeeded: value >> (8 * (little ? $0 : size - 1 - $0))) })
+            }
+            let offset = little ? (0..<4).reduce(0) { $0 | Int(fixture[4 + $1]) << (8 * $1) } : be(fixture, 4, 4)
+            let count = little ? Int(fixture[offset]) | Int(fixture[offset + 1]) << 8 : be(fixture, offset, 2)
+            var entries = (0..<count).map { index -> (Int, Data) in
+                let start = offset + 2 + index * 12
+                let tag = little ? Int(fixture[start]) | Int(fixture[start + 1]) << 8 : be(fixture, start, 2)
+                return (tag, Data(fixture[start..<(start + 12)]))
+            }
+            for (tag, record) in [(33723, iim), (34377, resource)] {
+                if fixture.count % 2 != 0 { fixture.append(0) }
+                var stored = record
+                let useLongs = packed && tag == 33723
+                if useLongs {
+                    stored += Data(repeating: 0, count: (4 - stored.count % 4) % 4)
+                    if little {
+                        stored = Data(stride(from: 0, to: stored.count, by: 4).flatMap {
+                            stored[$0..<($0 + 4)].reversed()
+                        })
+                    }
+                }
+                let entry = number(tag, 2) + number(useLongs ? 4 : 7, 2)
+                    + number(useLongs ? stored.count / 4 : stored.count, 4) + number(fixture.count, 4)
+                entries.append((tag, entry))
+                fixture += stored
+            }
+            if fixture.count % 2 != 0 { fixture.append(0) }
+            fixture.replaceSubrange(4..<8, with: number(fixture.count, 4))
+            fixture += number(entries.count, 2)
+            for (_, entry) in entries.sorted(by: { $0.0 < $1.0 }) { fixture += entry }
+            fixture += Data(repeating: 0, count: 4)
+            try fixture.write(to: file)
+        }
+        let original = try Data(contentsOf: file)
+        let encoded = try protectedBytes(original, ext: ext)
+        let before = try FileFavorite.readKeywords(file, expectedDigest: hash(original))
+        try require(before.contains(genreToRemove) && before.contains(retainedKeyword), "Legacy \(ext) keywords not read")
+        let change = try FileFavorite.writeGenres(adding: [], removing: [genreToRemove], to: file,
+                                                   expectedDigest: hash(original))
+        let reopened = try FileFavorite.readKeywords(file, expectedDigest: change.digest)
+        try require(!reopened.contains(genreToRemove) && reopened.contains(retainedKeyword), "Legacy \(ext) removal failed")
+        try require(protectedBytes(Data(contentsOf: file), ext: ext) == encoded, "Legacy \(ext) changed encoded data")
+    }
+
+    let commitFile = folder.appendingPathComponent("commit.txt")
+    try Data("before".utf8).write(to: commitFile)
+    let baseline = try FileFavorite.fileStat(commitFile)
+    var committed = false
+    try mustFail("Source swapped during verification was committed") {
+        try FileFavorite.commitIfCurrent(commitFile, baseline: baseline, matches: {
+            try Data("after".utf8).write(to: commitFile, options: .atomic)
+            return true
+        }, commit: { committed = true })
+    }
+    try require(!committed && Data(contentsOf: commitFile) == Data("after".utf8), "Replacement was modified")
+
+    let jpeg = folder.appendingPathComponent("sidecar.jpg")
+    let sidecar = jpeg.appendingPathExtension("xmp")
+    let stemSidecar = jpeg.deletingPathExtension().appendingPathExtension("xmp")
+    let old = Data(embeddedPacket.utf8)
+    try makeImage(jpeg, .jpeg)
+    let before = try hash(jpeg)
+    try old.write(to: stemSidecar)
+    try require(!load(jpeg).isFavorite && hash(jpeg) == before, "Opening a stem companion changed the Favorite or file")
+    try old.write(to: sidecar)
+    try require(!load(jpeg).isFavorite && hash(jpeg) == before, "Opening a full-name companion changed the Favorite or file")
+    try write(true, jpeg)
+    try require(load(jpeg).isFavorite, "Explicit embedded Favorite did not survive reopening")
+    try write(false, jpeg)
+    try require(!load(jpeg).isFavorite && Data(contentsOf: sidecar) == old && Data(contentsOf: stemSidecar) == old,
+                "A companion affected the Favorite or was modified")
+
+    try require(FileFavorite.readKeywords(genreFile, expectedDigest: combined.digest).contains("Keep me"),
+                "Coordinated keyword read lost an unrelated keyword")
+    try mustFail("A stale keyword read was accepted") {
+        _ = try FileFavorite.readKeywords(genreFile, expectedDigest: "stale")
+    }
 
     // Embed a packet with arbitrary XMP, without using the writer under test.
     let custom = folder.appendingPathComponent("custom.jpg")
@@ -245,26 +356,13 @@ func checkFavorites(in folder: URL) throws {
     }
     try require(!load(custom).isFavorite, "XMP-only Favorite survived removal")
 
-    let conventional = folder.appendingPathComponent("shared.xmp")
-    let jpegSibling = folder.appendingPathComponent("shared.jpg")
-    let pngSibling = folder.appendingPathComponent("shared.png")
-    try makeImage(jpegSibling, .jpeg)
-    try makeImage(pngSibling, .png)
-    try old.write(to: conventional)
-    let ambiguous = try load(jpegSibling)
-    try require(!ambiguous.isFavorite && ambiguous.note != nil, "Ambiguous companion applied")
-    try write(true, jpegSibling)
-    try require(Data(contentsOf: conventional) == old, "Ambiguous sidecar changed")
-
     let raw = folder.appendingPathComponent("fixture.dng")
     let unsupported = Data("Not a supported image".utf8)
     try unsupported.write(to: raw)
-    try old.write(to: FileFavorite.sidecarURL(raw))
-    let session = try load(raw)
-    try require(session.isFavorite && session.sessionOnly, "Legacy RAW Favorite did not initialize the session")
+    let session = load(raw)
+    try require(!session.isFavorite && session.sessionOnly, "Unsupported Favorite was not review-only")
     try mustFail("Unsupported source was rewritten") { try write(false, raw) }
-    try require(Data(contentsOf: raw) == unsupported && Data(contentsOf: FileFavorite.sidecarURL(raw)) == old,
-                "Unsupported source or sidecar changed")
+    try require(Data(contentsOf: raw) == unsupported, "Unsupported source changed")
 
     let complex = folder.appendingPathComponent("offset-based.jpg")
     try makeImage(complex, .jpeg)
@@ -288,7 +386,7 @@ func checkFavorites(in folder: URL) throws {
         withUnsafeBytes(of: UInt32(value).bigEndian) { Data($0) }
     }
     let packet = Data("http://ns.adobe.com/xap/1.0/\0<?xpacket begin=\"\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>".utf8)
-        + Data(legacyPacket.replacingOccurrences(of: "<r:li>Framewise:Favorite</r:li>", with: "").utf8)
+        + Data(embeddedPacket.replacingOccurrences(of: "<r:li>Framewise:Favorite</r:li>", with: "").utf8)
         + Data(repeating: 0x20, count: 2048) + Data("<?xpacket end=\"w\"?>".utf8)
     let app1 = appSegment(0xe1, packet)
     let primarySize = image.count + app1.count + 90
@@ -356,7 +454,7 @@ do {
         let copy = folder.appendingPathComponent("\(UUID()).\(input.pathExtension)")
         let before = try hash(input)
         try FileManager.default.copyItem(at: input, to: copy)
-        let state = try load(copy)
+        let state = load(copy)
         if state.sessionOnly {
             try mustFail("Unsupported sample was rewritten") { try write(!state.isFavorite, copy) }
             try require(hash(copy) == before, "Unsupported sample bytes changed")

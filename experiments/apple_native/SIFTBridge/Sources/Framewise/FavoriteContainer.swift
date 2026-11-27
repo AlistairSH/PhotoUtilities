@@ -16,7 +16,7 @@ enum FavoriteContainer {
 
     /// With no requested change, only reads the packet. Structural ambiguity fails closed.
     static func process(_ data: Data, format: Format, favorite: Bool? = nil,
-                        receipt: String? = nil, genreAdditions: Set<String> = [],
+                        genreAdditions: Set<String> = [],
                         genreRemovals: Set<String> = []) throws -> (bytes: Data, packet: Data?, legacyKeywords: Set<String>?) {
         let editsGenres = !genreAdditions.isEmpty || !genreRemovals.isEmpty
         let writesXMP = favorite != nil || editsGenres
@@ -27,13 +27,13 @@ enum FavoriteContainer {
             guard !seenPacket else { throw unsafe }
             seenPacket = true
             packet = original
-            guard writesXMP, original != nil || favorite == true || receipt != nil || !genreAdditions.isEmpty
+            guard writesXMP, original != nil || favorite == true || !genreAdditions.isEmpty
                 else { return original }
             let xml: FavoriteXMP
             do { xml = try FavoriteXMP(original) } catch { throw unsafe }
             let changed: Bool
             if let favorite {
-                changed = try xml.update(favorite: favorite, receipt: receipt)
+                changed = try xml.update(favorite: favorite)
             } else {
                 changed = try xml.updateKeywords(adding: genreAdditions, removing: genreRemovals)
             }
@@ -86,7 +86,7 @@ enum FavoriteContainer {
                     let original = Data(body.dropFirst(photoshop.count))
                     if !sawPhotoshop {
                         // Read raw IIM separately from Image I/O's synthesized IPTC view.
-                        legacyKeywords = try? jpegLegacyKeywords(original)
+                        legacyKeywords = try? resourceKeywords(original)
                     }
                     sawPhotoshop = true
                     if favorite == false || editsGenres {
@@ -163,7 +163,10 @@ enum FavoriteContainer {
             let p = 30 + colors
             guard let length = data.number(p, 4), length <= data.count - p - 4 else { throw unsafe }
             let end = p + 4 + length
-            let updated = try resources(Data(data[(p + 4)..<end]), removeIPTC: favorite == false, xmp: xmp)
+            let original = Data(data[(p + 4)..<end])
+            legacyKeywords = try resourceKeywords(original)
+            let updated = try resources(original, removeIPTC: favorite == false, xmp: xmp,
+                                        removing: genreRemovals)
             if writesXMP {
                 guard updated.count <= Int(UInt32.max) else { throw unsafe }
                 edit(p..<end, Data.number(updated.count, 4) + updated)
@@ -186,6 +189,7 @@ enum FavoriteContainer {
             }
             var imageFields: [Int: [Int]] = [:]
             let imageTags = [273, 279, 324, 325, 513, 514] // strip, tile and legacy JPEG data
+            let iptcRemovals: Set<String> = favorite == false ? [FileFavorite.keyword] : genreRemovals
             var lastTag = -1
             var insertion = ifd + 2 + count * 12
             for index in 0..<count {
@@ -208,7 +212,7 @@ enum FavoriteContainer {
                     imageFields[tag] = (0..<elements).map { data.number(offset + $0 * width, width, little)! }
                 }
                 if tag > 700 { insertion = min(insertion, p) }
-                guard tag == 700 || (favorite == false && (tag == 33723 || tag == 34377)) else { continue }
+                guard tag == 700 || tag == 33723 || tag == 34377 else { continue }
                 guard let type = data.number(p + 2, 2, little),
                       let elements = data.number(p + 4, 4, little),
                       type == 1 || type == 7 || (tag == 33723 && type == 4) else { throw unsafe }
@@ -221,21 +225,30 @@ enum FavoriteContainer {
                 switch tag {
                 case 700: updated = try xmp(original)
                 case 33723:
-                    if type == 4 {
-                        func ordered(_ bytes: Data) -> Data {
-                            guard little else { return bytes }
-                            var result = Data()
-                            for offset in stride(from: 0, to: bytes.count, by: 4) {
-                                result.append(contentsOf: bytes[offset..<(offset + 4)].reversed())
-                            }
-                            return result
+                    func ordered(_ bytes: Data) -> Data {
+                        guard type == 4, little else { return bytes }
+                        var result = Data()
+                        for offset in stride(from: 0, to: bytes.count, by: 4) {
+                            result.append(contentsOf: bytes[offset..<(offset + 4)].reversed())
                         }
-                        let iim = ordered(original)
-                        var filtered = try iptc(iim, adding: [], removing: [FileFavorite.keyword])
-                        filtered += Data(repeating: 0, count: (4 - filtered.count % 4) % 4)
-                        updated = ordered(filtered)
-                    } else { updated = try iptc(original, adding: [], removing: [FileFavorite.keyword]) }
-                default: updated = try resources(original, removeIPTC: true, xmp: nil)
+                        return result
+                    }
+                    var keywords: Set<String> = []
+                    var filtered = try iptc(ordered(original), adding: [], removing: iptcRemovals, preservePadding: type != 4) {
+                        keywords.insert($0)
+                    }
+                    legacyKeywords = (legacyKeywords ?? []).union(keywords)
+                    if type == 4 {
+                        let padding = (4 - filtered.count % 4) % 4
+                        filtered += Data(repeating: 0, count: padding)
+                    }
+                    updated = ordered(filtered)
+                default:
+                    if let keywords = try resourceKeywords(original) {
+                        legacyKeywords = (legacyKeywords ?? []).union(keywords)
+                    }
+                    updated = iptcRemovals.isEmpty ? original
+                        : try resources(original, removeIPTC: false, xmp: nil, removing: iptcRemovals)
                 }
                 if writesXMP, let updated, updated != original {
                     guard updated.count <= Int(UInt32.max) else { throw unsafe }
@@ -321,7 +334,7 @@ enum FavoriteContainer {
         return Data.number(body.count, 4) + typed + Data.number(Int(crc), 4)
     }
 
-    private static func jpegLegacyKeywords(_ data: Data) throws -> Set<String>? {
+    private static func resourceKeywords(_ data: Data) throws -> Set<String>? {
         var keywords: Set<String>?
         _ = try resources(data, removeIPTC: false, xmp: nil, inspectIPTC: { payload in
             guard keywords == nil else { throw unsafe }
@@ -333,12 +346,12 @@ enum FavoriteContainer {
     }
 
     private static func iptc(_ data: Data, adding: Set<String>, removing: Set<String>,
-                             inspect: ((String) -> Void)? = nil) throws -> Data {
+                             preservePadding: Bool = true, inspect: ((String) -> Void)? = nil) throws -> Data {
         var p = 0, result = Data(), trailer = Data()
         var missing = adding
         while p < data.count {
             if data.count - p <= 3 && data[p...].allSatisfy({ $0 == 0 }) {
-                trailer = Data(data[p...])
+                if preservePadding { trailer = Data(data[p...]) }
                 break
             }
             guard data[p] == 0x1c, let size = data.number(p + 3, 2) else { throw unsafe }
